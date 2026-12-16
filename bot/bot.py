@@ -8,14 +8,11 @@ Modes:
   postjornada – força el missatge de resultats i punts de la jornada
 
 Lògica automàtica (mode "auto"):
-  - Cada dia el workflow executa el bot en mode "auto".
-  - El bot detecta la jornada pròxima (partits sense resultat) i la acabada
-    (tots els partits amb resultat).
-  - Envia la PRÈVIA si el primer partit de la jornada comença AVUI o DEMÀ.
-  - Envia el POST-JORNADA si l'últim partit de la jornada va acabar AHIR o ABANS
-    i tots els partits de la jornada tenen resultat.
-  - Safeguard: comprova la taula ``bot_sent_messages`` a Supabase per evitar
-    enviar el mateix missatge més d'una vegada per jornada.
+  - Com a màxim un avís al dia (Europe/Madrid); prioritat al tancament.
+  - Tancament recent després del dia de l'últim partit, amb 11 resultats.
+  - Prèvia abans del primer partit, habitualment dijous i amb dos dies
+    naturals de marge; es pot escurçar si el primer partit és demà.
+  - bot_sent_messages evita tornar a anunciar la mateixa jornada i mode.
 
 Variables d'entorn (GitHub Secrets o .env):
   SUPABASE_URL          – URL del projecte Supabase  (compartit amb l'app web)
@@ -33,7 +30,8 @@ import os
 import sys
 import logging
 import requests
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 from supabase import create_client, Client
@@ -78,7 +76,7 @@ def get_supabase_client() -> Client:
 # ---------------------------------------------------------------------------
 # Obtenció de dades
 # ---------------------------------------------------------------------------
-def sync_hyper_results(client: Client) -> None:
+def sync_hyper_results(client: Client) -> bool:
     """Sincronitza només la finestra actual (-7 dies a +7 dies) des d'ESPN."""
     # Ruta relativa des de bot/bot.py cap a src/data/schedule.json
     base_dir = os.path.dirname(os.path.abspath(__file__))
@@ -87,7 +85,7 @@ def sync_hyper_results(client: Client) -> None:
     schedule = load_schedule(schedule_path)
     if not schedule:
         log.warning("No s'ha pogut carregar %s per a la sincronització.", schedule_path)
-        return
+        return False
 
     today = date.today()
     start_date = (today - timedelta(days=7)).strftime("%Y%m%d")
@@ -132,9 +130,11 @@ def sync_hyper_results(client: Client) -> None:
         if rows:
             client.table("hyper_results").upsert(rows, on_conflict="match_key").execute()
             log.info("Sincronització lleugera completada: %d partits actualitzats.", len(rows))
+            return True
 
     except Exception as exc:
         log.error("Error en sincronització d'ESPN: %s", exc)
+    return False
 
 def fetch_current_round(client: Client, mode: str) -> int:
     """Detecta la jornada en curs o retorna ROUND_NUMBER si s'ha especificat."""
@@ -184,83 +184,112 @@ def _parse_match_date(match: dict) -> date | None:
     except ValueError:
         return None
 
-def detect_what_to_send(client: Client) -> list[tuple[str, int]]:
-    """
-    Mode "auto": analitza les dates dels partits i retorna la llista de
-    missatges a enviar com a [(mode, round_number), ...].
+MADRID = ZoneInfo("Europe/Madrid")
+MATCHES_PER_ROUND = 11
+CLOSE_LOOKBACK_DAYS = 3
 
-    Lògica:
-      - PRÈVIA: jornada sense cap resultat on el primer partit comença avui o demà.
-      - POST-JORNADA: 
-          1. Tots els partits de la jornada tenen resultat (enviament immediat).
-          2. O BÉ ja és dimarts/posterior a la data de l'últim partit (fallback per partits aplaçats).
-    """
-    today = date.today()
-    max_preview_date = today + timedelta(days=3) # Dijous/Divendres veuen fins a Diumenge/Dilluns
 
-    resp = (
-        client.table("hyper_results")
-        .select("jornada, match_date, home_goals, away_goals")
-        .not_.is_("jornada", "null")
-        .order("match_date")
-        .execute()
-    )
-    all_matches = resp.data or []
+def _match_dates(matches: list[dict]) -> list[date]:
+    dates = [_parse_match_date(match) for match in matches]
+    return [day for day in dates if day is not None]
 
-    # Agrupar per jornada
-    rounds: dict[int, list[dict]] = {}
-    for m in all_matches:
-        rn = m.get("jornada")
-        if rn is not None:
-            rounds.setdefault(int(rn), []).append(m)
 
-    actions: list[tuple[str, int]] = []
-    preview_added = False  # Flag per assegurar que NOMÉS afegim UNA prèvia
-
-    for rn, matches in sorted(rounds.items()):
-        total_partits_bdd = len(matches)
-        is_tuesday_or_later = today.weekday() >= 1  # 0=Dilluns, 1=Dimarts...
-
-        # Comprovem si TOTS els partits registrats d'aquesta jornada tenen resultat
-        has_results = all(
+def _can_close_round(matches: list[dict], today: date) -> bool:
+    # hyper_results can also contain live scores: never close on match day.
+    dates = _match_dates(matches)
+    return (
+        len(matches) == len(dates) == MATCHES_PER_ROUND
+        and all(m.get("match_key") for m in matches)
+        and len({m["match_key"] for m in matches}) == MATCHES_PER_ROUND
+        and max(dates) < today
+        and all(
             m.get("home_goals") is not None and m.get("away_goals") is not None
             for m in matches
         )
+    )
 
-        # Comprovar si cap partit té resultat encara
-        no_results = all(
-            m.get("home_goals") is None and m.get("away_goals") is None
-            for m in matches
-        )
 
-        dates = [_parse_match_date(m) for m in matches]
-        valid_dates = [d for d in dates if d is not None]
-        first_match_date = min(valid_dates) if valid_dates else None
+def plan_notice(
+    matches: list[dict],
+    today: date,
+    last_notice_day: date | None,
+    was_sent,
+) -> tuple[str, int] | None:
+    """Choose one notice per Madrid calendar day, with closing priority."""
+    if last_notice_day is not None and last_notice_day >= today:
+        return None
 
-        # ------------------------------------------------------------------
-        # 1. PRÈVIA (Si la jornada existeix a la BDD sense resultats)
-        # ------------------------------------------------------------------
-        if no_results and first_match_date and (today <= first_match_date <= max_preview_date):
-            if not preview_added and not already_sent(client, rn, "previa"):
-                actions.append(("previa", rn))
-                preview_added = True
+    rounds: dict[int, list[dict]] = {}
+    for match in matches:
+        rn = match.get("jornada")
+        if rn is not None:
+            rounds.setdefault(int(rn), []).append(match)
 
-        # ------------------------------------------------------------------
-        # 2. POST-JORNADA:
-        #    a) Condició ideal: Tots els partits s'han jugat (envia diumenge/dilluns al moment)
-        #    b) Fallback: Ja és dimarts o posterior a la fi de la jornada (per partits aplaçats)
-        # ------------------------------------------------------------------
-        if has_results and total_partits_bdd == 11:
-            # Condició ideal: Tenim els 11 partits amb resultat -> Enviem ja!
-            if not already_sent(client, rn, "postjornada"):
-                actions.append(("postjornada", rn))
-        elif has_results and 0 < total_partits_bdd < 11 and is_tuesday_or_later:
-            # Fallback: És dimarts o més tard, i no han arribat els 11 partits.
-            # Donem la jornada per tancada amb els partits que tenim.
-            if not already_sent(client, rn, "postjornada"):
-                actions.append(("postjornada", rn))
+    closures = []
+    previews = []
+    for rn, items in rounds.items():
+        dates = _match_dates(items)
+        if not dates or len(dates) != len(items):
+            continue
+        first, last = min(dates), max(dates)
+        if (
+            _can_close_round(items, today)
+            and (today - last).days <= CLOSE_LOOKBACK_DAYS
+        ):
+            closures.append((last, rn))
 
-    return actions
+        days_until = (first - today).days
+        # Thursday is the first ordinary weekend preview day. A midweek
+        # match (or a fixture tomorrow) can use an earlier slot.
+        ordinary_weekend = first.weekday() in (4, 5, 6)
+        gap = (today - last_notice_day).days if last_notice_day else None
+        if (
+            1 <= days_until <= 3
+            and (not ordinary_weekend or today.weekday() >= 3 or days_until == 1)
+            and (gap is None or gap >= 2 or days_until == 1)
+            and all(m.get("home_goals") is None and m.get("away_goals") is None for m in items)
+        ):
+            previews.append((first, rn))
+
+    for _, rn in sorted(closures, reverse=True):
+        if not was_sent(rn, "postjornada"):
+            return "postjornada", rn
+    for _, rn in sorted(previews):
+        if not was_sent(rn, "previa"):
+            return "previa", rn
+    return None
+
+
+def _last_notice_day(client: Client) -> date | None:
+    # Do not publish if the receipt lookup fails.
+    rows = (
+        client.table("bot_sent_messages")
+        .select("sent_at")
+        .order("sent_at", desc=True)
+        .limit(1)
+        .execute()
+    ).data or []
+    if not rows:
+        return None
+    sent = datetime.fromisoformat(rows[0]["sent_at"].replace("Z", "+00:00"))
+    if sent.tzinfo is None:
+        raise ValueError("bot_sent_messages.sent_at has no timezone")
+    return sent.astimezone(MADRID).date()
+
+
+def detect_what_to_send(client: Client) -> list[tuple[str, int]]:
+    rows = (
+        client.table("hyper_results")
+        .select("jornada, match_key, match_date, home_goals, away_goals")
+        .not_.is_("jornada", "null")
+        .order("match_date")
+        .execute()
+    ).data or []
+    notice = plan_notice(
+        rows, datetime.now(MADRID).date(), _last_notice_day(client),
+        lambda rn, mode: already_sent(client, rn, mode),
+    )
+    return [notice] if notice else []
 
 
 # ---------------------------------------------------------------------------
@@ -281,9 +310,9 @@ def already_sent(client: Client, round_number: int, mode: str) -> bool:
             .execute()
         )
         return bool(resp.data)
-    except Exception as exc:
-        log.warning("No s'ha pogut consultar bot_sent_messages: %s. Es continuarà.", exc)
-        return False
+    except Exception:
+        log.error("No s'ha pogut consultar bot_sent_messages; no s'enviarà cap avís.")
+        raise
 
 
 def mark_sent(client: Client, round_number: int, mode: str) -> None:
@@ -469,35 +498,10 @@ def _send_for_round(client: Client, mode: str, round_number: int) -> None:
         log.warning("No s'han trobat partits a la BDD per a la jornada %s.", round_number)
         return
 
-    # 3. CANDAU DE SEGURETAT PER A POST-JORNADA (Aplica a 'auto' i manual)
-    if mode == "postjornada" and str(FORCE_SEND).lower() != "true":
-        total_partits = len(matches)
-        
-        # Tots els partits registrats tenen resultat definitiu?
-        partits_completats = all(
-            m.get("home_goals") is not None and m.get("away_goals") is not None
-            for m in matches
-        )
-        
-        # Comprovació del dia de la setmana (0=Dilluns, 1=Dimarts, ..., 6=Diumenge)
-        is_tuesday_or_later = date.today().weekday() >= 1
-
-        # Si hi ha partits a la BDD que encara no tenen gols registrats
-        if not partits_completats:
-            log.warning(
-                "CANCEL·LAT: Queden partits registrats a la BDD per a la jornada %s sense resultat.",
-                round_number
-            )
-            return
-
-        # Si hi ha menys d'11 partits registrats i encara és dilluns o cap de setmana
-        if total_partits < 11 and not is_tuesday_or_later:
-            log.warning(
-                "CANCEL·LAT: S'ha intentat enviar el POST-JORNADA per a la jornada %s, però només "
-                "hi ha %d/11 partits a la BDD i encara és dilluns (o cap de setmana). "
-                "S'esperarà a dimarts per donar la jornada per tancada.",
-                round_number, total_partits
-            )
+    # Revalidate before publishing, including non-forced manual runs.
+    if mode == "postjornada" and not FORCE_SEND:
+        if not _can_close_round(matches, datetime.now(MADRID).date()):
+            log.warning("Jornada %s encara no es pot tancar: calen els 11 resultats.", round_number)
             return
 
     # 4. Carregar participants i classificació
@@ -535,10 +539,16 @@ def main() -> None:
 
     # 1. PAS CLAU: Manteniment automàtic de la taula hyper_results
     log.info("Sincronitzant partits d'ESPN amb Supabase...")
-    sync_hyper_results(client)
+    synced = sync_hyper_results(client)
+    if BOT_MODE == "auto" and not synced:
+        log.warning("Sincronització no confirmada; no s’enviarà cap avís automàtic.")
+        return
 
     # 2. Execució normal del bot
     if BOT_MODE == "auto":
+        # FORCE_SEND is meant for explicit manual sends, never for auto.
+        if FORCE_SEND:
+            raise ValueError("FORCE_SEND requires an explicit mode")
         # Detecció intel·ligent: envia prèvia/post-jornada segons les dates
         actions = detect_what_to_send(client)
         if not actions:
