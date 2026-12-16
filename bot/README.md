@@ -17,14 +17,17 @@ Bot automatitzat que genera i envia missatges de **prèvia** i **post-jornada** 
 
 ## Lògica del workflow (robust a jornades intersetmanals)
 
-El workflow s'executa **cada dia a les 19:00 UTC**. En mode `auto` (per defecte):
+El workflow està configurat cada dia a les **08:00 UTC**. Les decisions
+d'enviament en mode `auto` es prenen en l'horari d'Europa/Madrid:
 
-1. Consulta totes les jornades i dates dels partits a `hyper_results`
-2. **Missatge prèvia**: s'envia si la jornada pendent té el primer partit avui o demà
-3. **Missatge post-jornada**: s'envia si tots els partits d'una jornada ja tenen resultat i l'últim va acabar ahir o abans
-4. **Safeguard de duplicats**: comprova la taula `bot_sent_messages`; si ja s'ha enviat per a `(jornada, mode)`, no envia res
-
-Gràcies a la detecció per dates, funciona correctament per a jornades entre setmana, caps de setmana llargs i qualsevol calendari irregular.
+1. Només s'envia un avís automàtic al dia. Si coincideixen, el tancament té prioritat.
+2. **Tancament**: calen els 11 partits amb resultat; s'envia després del dia de
+   l'últim partit i només durant els tres dies següents. Els tancaments antics
+   no es reprodueixen en reactivar el workflow.
+3. **Prèvia**: d'un a tres dies abans del primer partit. En una setmana normal,
+   a partir de dijous, amb dos dies naturals de marge des de l'últim avís. Si el
+   primer partit és l'endemà, es pot enviar l'endemà del tancament, mai el mateix dia.
+4. Si no es poden consultar els enviaments anteriors, el bot no publica.
 
 ---
 
@@ -208,7 +211,7 @@ INSERT INTO bot_sent_messages (jornada, mode) VALUES ({n}, '{mode}') ON CONFLICT
 
 | Trigger | Mode | Quan |
 |---|---|---|
-| Cron automàtic diari | `auto` | Cada dia a les 19:00 UTC (21:00 CEST) |
+| Cron automàtic diari | `auto` | Cada dia a les 08:00 UTC (09:00 CET / 10:00 CEST) |
 | `workflow_dispatch` manual | `auto` / `previa` / `postjornada` | Seleccionable |
 
 El `workflow_dispatch` admet:
