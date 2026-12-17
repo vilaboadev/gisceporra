@@ -8,6 +8,14 @@
 import { calculateHyperMatchPoints, getHyperBadgeColor, calculateHyperUserTotal } from './hyper-scoring.js';
 import { getTeamInfo, getTeamBadgeUrl, HYPER_TEAMS } from './hyper-teams.js';
 import HYPER_JORNADES_SCHEDULE from './data/schedule.json' with { type: 'json' };
+import HYPER_FIXTURES from './data/hyper-fixtures.json' with { type: 'json' };
+const HYPER_ROUND_BY_PAIR = new Map(
+  Object.entries(HYPER_FIXTURES.rounds).flatMap(([round, pairs]) =>
+    pairs.map(pair => [pair, Number(round)])
+  )
+);
+const MADRID_MATCH_DAY = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Madrid', dateStyle: 'short' });
+
 export { HYPER_JORNADES_SCHEDULE };
 
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -80,6 +88,9 @@ export function espnEventToHyperMatch(e) {
   const dateStr = e.date ? e.date.slice(0, 10) : '';
   const timeStr = e.date ? (e.date.slice(11, 16) + ':00') : '00:00:00';
   const timeMs = e.date ? (Date.parse(e.date) || 0) : 0;
+  const jornada = HYPER_ROUND_BY_PAIR.get(`${home?.team?.id}-${away?.team?.id}`) ?? null;
+  const isOfficialFinal = isFinished && e.status?.type?.name === 'STATUS_FULL_TIME'
+    && /^\d+$/.test(String(home?.score)) && /^\d+$/.test(String(away?.score));
 
   return {
     idEvent: String(e.id),
@@ -92,6 +103,8 @@ export function espnEventToHyperMatch(e) {
     strTime: timeStr,
     strTimestamp: e.date || '',
     timeMs,
+    jornada,
+    isOfficialFinal,
     intHomeScore: isFinished || isLive ? String(home?.score ?? '0') : null,
     intAwayScore: isFinished || isLive ? String(away?.score ?? '0') : null,
     strHomeBadge: home?.team?.logo || '',
@@ -252,34 +265,8 @@ export async function getLeagueEventsCache(allTeamIds, { forceRefresh = false } 
 }
 
 /**
- * Calcula la jornada associada a una data de partit basant-se en el literal de referència.
- * Assigna la jornada del diumenge més proper a la data del partit.
- * @param {string} matchDateStr Data en format YYYY-MM-DD
- * @returns {number} Número de jornada (1-42)
- */
-function getJornadaFromLiteral(matchDateStr) {
-  if (!matchDateStr) return 1;
-  const matchMs = new Date(matchDateStr).getTime();
-
-  let minDiff = Infinity;
-  let bestJornada = 1;
-
-  for (const item of HYPER_JORNADES_SCHEDULE) {
-    const refMs = new Date(item.dateRef).getTime();
-    const diff = Math.abs(matchMs - refMs);
-    if (diff < minDiff) {
-      minDiff = diff;
-      bestJornada = item.jornada;
-    }
-  }
-
-  return bestJornada;
-}
-
-/**
  * Sincronitza els resultats finalitzats d'ESPN a la taula `hyper_results` de Supabase.
- * Inclou la columna `jornada`, calculada a partir de la posició del partit al calendari
- * complet (grups de 11 partits per jornada).
+ * Utilitza els emparellaments oficials de la RFEF; no dedueix la jornada de la data.
  * @param {object} dbClient Client de Supabase
  * @returns {Promise<boolean>}
  */
@@ -289,24 +276,18 @@ export async function syncHyperResults(dbClient) {
     const matches = await fetchEspnLeagueMatches();
     if (!Array.isArray(matches) || matches.length === 0) return false;
 
-    const finishedMatches = matches.filter(m => m.intHomeScore != null && m.intAwayScore != null);
+    const finishedMatches = matches.filter(m => m.isOfficialFinal && m.jornada && m.timeMs);
     if (finishedMatches.length === 0) return false;
 
-    const indexMap = new Map(matches.map((m, i) => [m, i]));
-    const rowsToUpsert = finishedMatches.map(m => {
-      // Si el partit ja porta la jornada d'origen s'usa, si no la calculem amb el literal
-      const jornada = m.jornada ? Number(m.jornada) : getJornadaFromLiteral(m.strDate);
-      const idx = indexMap.get(m) ?? 0;
-      return {
-        match_key: String(m.idEvent),
-        home_team: m.strHomeTeam,
-        away_team: m.strAwayTeam,
-        home_goals: parseInt(m.intHomeScore, 10),
-        away_goals: parseInt(m.intAwayScore, 10),
-        match_date: m.strDate || null,
-        jornada,
-      };
-    });
+    const rowsToUpsert = finishedMatches.map(m => ({
+      match_key: String(m.idEvent),
+      home_team: m.strHomeTeam,
+      away_team: m.strAwayTeam,
+      home_goals: Number(m.intHomeScore),
+      away_goals: Number(m.intAwayScore),
+      match_date: MADRID_MATCH_DAY.format(m.timeMs),
+      jornada: m.jornada,
+    }));
 
     const { error } = await dbClient
       .from('hyper_results')
