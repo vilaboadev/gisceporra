@@ -30,13 +30,13 @@ import os
 import sys
 import logging
 import requests
-from datetime import date, datetime, timedelta
-from zoneinfo import ZoneInfo
+from datetime import date, datetime
 
 from dotenv import load_dotenv
 from supabase import create_client, Client
 
-from logic import load_schedule, get_jornada_from_date, format_prejornada_message, format_postjornada_message
+from espn import MADRID, fetch_notice_rows
+from logic import format_prejornada_message, format_postjornada_message
 
 # ---------------------------------------------------------------------------
 # Configuració de logging
@@ -76,65 +76,18 @@ def get_supabase_client() -> Client:
 # ---------------------------------------------------------------------------
 # Obtenció de dades
 # ---------------------------------------------------------------------------
-def sync_hyper_results(client: Client) -> bool:
-    """Sincronitza només la finestra actual (-7 dies a +7 dies) des d'ESPN."""
-    # Ruta relativa des de bot/bot.py cap a src/data/schedule.json
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    schedule_path = os.path.abspath(os.path.join(base_dir, "..", "src", "data", "schedule.json"))
-
-    schedule = load_schedule(schedule_path)
-    if not schedule:
-        log.warning("No s'ha pogut carregar %s per a la sincronització.", schedule_path)
-        return False
-
-    today = date.today()
-    start_date = (today - timedelta(days=7)).strftime("%Y%m%d")
-    end_date = (today + timedelta(days=7)).strftime("%Y%m%d")
-
-    # Petició lleugera: només 2 setmanes al voltant d'avui
-    url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/esp.2/scoreboard?dates={start_date}-{end_date}&limit=50"
-
+def sync_hyper_results(client: Client, today: date) -> list[dict] | None:
+    """Sincronitza les jornades amb partits dins la finestra de consulta d'ESPN."""
     try:
-        resp = requests.get(url, timeout=15)
-        resp.raise_for_status()
-        events = resp.json().get("events", [])
-
-        rows = []
-        for e in events:
-            raw_date = e.get("date", "")
-            date_str = raw_date[:10] if raw_date else None
-            j_info = get_jornada_from_date(date_str, schedule)
-
-            comp = e.get("competitions", [{}])[0]
-            competitors = comp.get("competitors", [])
-            home = next((c for c in competitors if c.get("homeAway") == "home"), {})
-            away = next((c for c in competitors if c.get("homeAway") == "away"), {})
-
-            status = e.get("status", {}).get("type", {})
-            is_completed = status.get("completed") is True
-            is_live = status.get("state") == "in"
-
-            home_goals = int(home.get("score", 0)) if (is_completed or is_live) else None
-            away_goals = int(away.get("score", 0)) if (is_completed or is_live) else None
-
-            rows.append({
-                "match_key": str(e.get("id")),
-                "home_team": home.get("team", {}).get("name") or home.get("team", {}).get("displayName", ""),
-                "away_team": away.get("team", {}).get("name") or away.get("team", {}).get("displayName", ""),
-                "home_goals": home_goals,
-                "away_goals": away_goals,
-                "match_date": date_str,
-                "jornada": j_info["jornada"]
-            })
-
+        rows = fetch_notice_rows(requests.get, today)
         if rows:
             client.table("hyper_results").upsert(rows, on_conflict="match_key").execute()
-            log.info("Sincronització lleugera completada: %d partits actualitzats.", len(rows))
-            return True
-
+        log.info("Sincronització ESPN completada: %d partits.", len(rows))
+        return rows
     except Exception as exc:
-        log.error("Error en sincronització d'ESPN: %s", exc)
-    return False
+        log.error("No s'ha pogut confirmar la sincronització d'ESPN: %s", exc)
+        return None
+
 
 def fetch_current_round(client: Client, mode: str) -> int:
     """Detecta la jornada en curs o retorna ROUND_NUMBER si s'ha especificat."""
@@ -184,7 +137,6 @@ def _parse_match_date(match: dict) -> date | None:
     except ValueError:
         return None
 
-MADRID = ZoneInfo("Europe/Madrid")
 MATCHES_PER_ROUND = 11
 CLOSE_LOOKBACK_DAYS = 3
 
@@ -195,7 +147,7 @@ def _match_dates(matches: list[dict]) -> list[date]:
 
 
 def _can_close_round(matches: list[dict], today: date) -> bool:
-    # hyper_results can also contain live scores: never close on match day.
+    # Never close on the last fixture’s Madrid calendar day.
     dates = _match_dates(matches)
     return (
         len(matches) == len(dates) == MATCHES_PER_ROUND
@@ -229,7 +181,7 @@ def plan_notice(
     previews = []
     for rn, items in rounds.items():
         dates = _match_dates(items)
-        if not dates or len(dates) != len(items):
+        if len(items) != MATCHES_PER_ROUND or len(dates) != len(items):
             continue
         first, last = min(dates), max(dates)
         if (
@@ -247,6 +199,7 @@ def plan_notice(
             1 <= days_until <= 3
             and (not ordinary_weekend or today.weekday() >= 3 or days_until == 1)
             and (gap is None or gap >= 2 or days_until == 1)
+            and len({m.get("match_key") for m in items if m.get("match_key")}) == MATCHES_PER_ROUND
             and all(m.get("home_goals") is None and m.get("away_goals") is None for m in items)
         ):
             previews.append((first, rn))
@@ -277,16 +230,10 @@ def _last_notice_day(client: Client) -> date | None:
     return sent.astimezone(MADRID).date()
 
 
-def detect_what_to_send(client: Client) -> list[tuple[str, int]]:
-    rows = (
-        client.table("hyper_results")
-        .select("jornada, match_key, match_date, home_goals, away_goals")
-        .not_.is_("jornada", "null")
-        .order("match_date")
-        .execute()
-    ).data or []
+def detect_what_to_send(client: Client, rows: list[dict], today: date) -> list[tuple[str, int]]:
+    # Plan from freshly verified fixtures, not from stale/live scores stored in Supabase.
     notice = plan_notice(
-        rows, datetime.now(MADRID).date(), _last_notice_day(client),
+        rows, today, _last_notice_day(client),
         lambda rn, mode: already_sent(client, rn, mode),
     )
     return [notice] if notice else []
@@ -439,9 +386,8 @@ def fetch_rankings(client: Client) -> list[dict]:
     return rankings
 
 
-def fetch_predictions_for_round(client: Client, round_number: int) -> list[dict]:
-    """Prediccions de tots els jugadors per als partits de la jornada indicada, filtrant per match_date."""
-    matches = fetch_matches(client, round_number)
+def fetch_predictions_for_matches(client: Client, matches: list[dict]) -> list[dict]:
+    """Prediccions pels identificadors verificats dels partits."""
     if not matches:
         return []
     match_keys = [m["match_key"] for m in matches if m.get("match_key")]
@@ -484,7 +430,9 @@ def send_telegram_message(text: str) -> None:
         sys.exit(1)
 
 
-def _send_for_round(client: Client, mode: str, round_number: int) -> None:
+def _send_for_round(
+    client: Client, mode: str, round_number: int, matches: list[dict] | None = None
+) -> None:
     """Genera i envia el missatge per a una jornada i mode concret."""
     
     # 1. Safeguard de duplicats (tret que FORCE_SEND sigui True)
@@ -492,8 +440,9 @@ def _send_for_round(client: Client, mode: str, round_number: int) -> None:
         log.info("Missatge '%s' jornada %s ja enviat anteriorment. Saltant.", mode, round_number)
         return
 
-    # 2. Carregar els partits de la jornada des de Supabase
-    matches = fetch_matches(client, round_number)
+    # Auto uses exactly the same verified rows as the planner.
+    if matches is None:
+        matches = fetch_matches(client, round_number)
     if not matches:
         log.warning("No s'han trobat partits a la BDD per a la jornada %s.", round_number)
         return
@@ -513,7 +462,7 @@ def _send_for_round(client: Client, mode: str, round_number: int) -> None:
 
     # 5. Formatar el missatge segons el mode
     if mode == "postjornada":
-        predictions = fetch_predictions_for_round(client, round_number)
+        predictions = fetch_predictions_for_matches(client, matches)
         log.info("Prediccions carregades: %d", len(predictions))
         rankings_before = _compute_rankings_before(rankings, matches, predictions)
         message = format_postjornada_message(
@@ -539,10 +488,11 @@ def main() -> None:
 
     # 1. PAS CLAU: Manteniment automàtic de la taula hyper_results
     log.info("Sincronitzant partits d'ESPN amb Supabase...")
-    synced = sync_hyper_results(client)
-    if BOT_MODE == "auto" and not synced:
+    today = datetime.now(MADRID).date()
+    rows = sync_hyper_results(client, today)
+    if BOT_MODE == "auto" and rows is None:
         log.warning("Sincronització no confirmada; no s’enviarà cap avís automàtic.")
-        return
+        sys.exit(1)
 
     # 2. Execució normal del bot
     if BOT_MODE == "auto":
@@ -550,13 +500,13 @@ def main() -> None:
         if FORCE_SEND:
             raise ValueError("FORCE_SEND requires an explicit mode")
         # Detecció intel·ligent: envia prèvia/post-jornada segons les dates
-        actions = detect_what_to_send(client)
+        actions = detect_what_to_send(client, rows, today)
         if not actions:
             log.info("Mode auto: cap missatge a enviar avui.")
             return
         for mode, round_number in actions:
             log.info("Mode auto → enviant '%s' per jornada %s", mode, round_number)
-            _send_for_round(client, mode, round_number)
+            _send_for_round(client, mode, round_number, [r for r in rows if r["jornada"] == round_number])
     else:
         # Mode explicit (previa / postjornada)
         round_number = fetch_current_round(client, BOT_MODE)
