@@ -284,3 +284,17 @@ Compara la comunitat autònoma dels dos equips (mapa `TEAM_REGION` a `logic.py`)
    - Resultat exacte → **3 pts**
    - Signe correcte (V/E/D) → **1 pt**
    - Signe incorrecte → **0 pts**
+
+### Font de dades de les jornades (2026/27)
+
+`src/data/hyper-fixtures.json` conté els 462 emparellaments de la fase regular
+del calendari oficial RFEF, indexats amb els identificadors d'equip d'ESPN.
+Cal actualitzar aquest fitxer i `schedule.json` quan canviï la temporada.
+La data d'un ajornament no canvia la seva jornada.
+
+El bot mira la setmana de dilluns al dilluns següent en hora de Madrid, amb
+tres dies de marge mòbil per als avisos. ESPN accepta consultes mensuals
+`YYYYMM`; el bot les reutilitza i n'acota localment els partits. Si hi ha un
+ajornat d'una jornada incompleta, consulta també el mes del calendari original.
+La prèvia i el tancament automàtics necessiten els 11 partits, i només es
+compten els marcadors confirmats com a finals. Si ESPN falla, el bot no publica.
