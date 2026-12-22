@@ -418,7 +418,7 @@ def format_prejornada_message(
         is_duel = bool(ph and pa)
         is_derby = id(match) in derby_set
 
-        # Només va a "featured" (Dols Directes / Derbis) si és DUEL DIRECTE o DERBI
+        # Només va a "featured" (Duels Directes / Derbis) si és DUEL DIRECTE o DERBI
         if is_duel or is_derby:
             featured.append({
                 "match": match, "player_home": ph, "player_away": pa,
@@ -431,7 +431,7 @@ def format_prejornada_message(
     lines.append(f"🚨 <b>PRÈVIA JORNADA {round_number}</b> 🚨")
     lines.append("")
 
-    # 1. DOLS DIRECTES I DERBIS DESTACATS
+    # 1. DUELS DIRECTES I DERBIS DESTACATS
     for item in featured:
         m = item["match"]
         home_name = _get_canonical_team_name(m.get("home_team"))
@@ -484,7 +484,7 @@ def format_prejornada_message(
 def _categorize_matches(matches: list[dict], t2p: dict) -> tuple[list[dict], list[dict]]:
     """
     Separa els partits entre:
-      - featured: Dols directes (TOTS DOS equips tenen un participant de la lligueta)
+      - featured: Duels directes (TOTS DOS equips tenen un participant de la lligueta)
       - rest: Partits d'un sol participant (NOMÉS 1 dels dos equips és d'un participant)
     """
     featured = []
@@ -530,7 +530,7 @@ def format_postjornada_message(
 ) -> str:
     """
     Construeix el text en format HTML per al missatge de Post-Jornada
-    separant clarament Dols Directes de la Resta de Participants.
+    separant clarament Duels Directes de la Resta de Participants.
     """
     if postponed_matches is None:
         postponed_matches = []
@@ -601,10 +601,10 @@ def format_postjornada_message(
         return result_lines
 
     # ---------------------------------------------------------------------------
-    # 1. DOLS DIRECTES (2 PARTICIPANTS ENFRONTATS)
+    # 1. DUELS DIRECTES (2 PARTICIPANTS ENFRONTATS)
     # ---------------------------------------------------------------------------
     if featured:
-        lines.append("⚔️ <b>DOLS DIRECTES DE LA JORNADA:</b>")
+        lines.append("⚔️ <b>DUELS DIRECTES DE LA JORNADA:</b>")
         for item in featured:
             m = item["match"]
             home_name = _esc(m.get("home_team", "?"))
